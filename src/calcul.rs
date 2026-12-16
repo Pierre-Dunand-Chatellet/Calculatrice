@@ -1,4 +1,5 @@
 use crate::exact::{c, complexe, nombre, Rat, C, X};
+use crate::matrice::{reduire, Forme, Res};
 use crate::saisie::{nom_en, Item, Row, Sorte};
 use std::f64::consts::PI;
 
@@ -21,6 +22,9 @@ pub enum F {
     Conj,
     Re,
     Im,
+    Det,
+    Transp,
+    Rang,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -38,6 +42,8 @@ pub enum E {
     Int(Box<[E; 3]>),
     Som(Box<[E; 3]>),
     Der(Box<[E; 2]>),
+    Mat(usize, Vec<E>),
+    V(Box<Val>),
 }
 
 pub fn bin(op: char, a: E, b: E) -> E {
@@ -170,6 +176,8 @@ impl Lecteur<'_> {
                 Sorte::Int => Ok(E::Int(Box::new([sous(&k[0], n)?, sous(&k[1], n)?, sous(&k[2], n)?]))),
                 Sorte::Som => Ok(E::Som(Box::new([sous(&k[0], n)?, sous(&k[1], n)?, sous(&k[2], n)?]))),
                 Sorte::Der => Ok(E::Der(Box::new([sous(&k[0], n)?, sous(&k[1], n)?]))),
+                Sorte::Mat(_, c) => Ok(E::Mat(*c, k.iter().map(|k| sous(k, n)).collect::<R<_>>()?)),
+                Sorte::Sys(_) | Sorte::Bar => Err("Cet élément ne se calcule pas.".into()),
                 Sorte::Exp | Sorte::Ind => Err("Il manque ce qu’il faut élever à la puissance.".into()),
             };
         }
@@ -211,6 +219,9 @@ impl Lecteur<'_> {
             "conj" => F::Conj,
             "Re" => F::Re,
             "Im" => F::Im,
+            "det" => F::Det,
+            "transp" => F::Transp,
+            "rang" => F::Rang,
             _ => F::Rac,
         };
         let mut puissance = None;
@@ -288,6 +299,7 @@ impl E {
                 k[1].libres(v);
                 sans(&k[0], 'x', v);
             }
+            E::Mat(_, k) => k.iter().for_each(|e| e.libres(v)),
             _ => {}
         }
     }
@@ -296,6 +308,18 @@ impl E {
         let mut v = vec![];
         self.libres(&mut v);
         v.contains(&x)
+    }
+
+    pub fn remplacer(&self, y: char, par: &E) -> E {
+        let r = |e: &E| Box::new(e.remplacer(y, par));
+        match self {
+            E::Var(v) if *v == y => par.clone(),
+            E::Neg(a) => E::Neg(r(a)),
+            E::F(f, a) => E::F(*f, r(a)),
+            E::Fact(a) => E::Fact(r(a)),
+            E::Bin(op, a, b) => E::Bin(*op, r(a), r(b)),
+            _ => self.clone(),
+        }
     }
 
     pub fn lourde(&self) -> bool {
@@ -421,7 +445,7 @@ impl Val {
 
 pub struct Env<'a> {
     pub deg: bool,
-    pub refs: &'a [Val],
+    pub refs: &'a [Res],
     pub vars: Vec<(char, C)>,
     pub vx: Vec<(char, X)>,
     pub budget: u64,
@@ -430,7 +454,7 @@ pub struct Env<'a> {
 pub const BUDGET: u64 = 4_000_000;
 
 impl<'a> Env<'a> {
-    pub fn new(deg: bool, refs: &'a [Val]) -> Self {
+    pub fn new(deg: bool, refs: &'a [Res]) -> Self {
         Env { deg, refs, vars: vec![], vx: vec![], budget: BUDGET }
     }
     fn payer(&mut self) -> R<()> {
@@ -438,7 +462,11 @@ impl<'a> Env<'a> {
         Ok(())
     }
     fn reference(&self, n: usize) -> R<&Val> {
-        n.checked_sub(1).and_then(|k| self.refs.get(k)).ok_or_else(|| format!("Il n’y a pas encore de ligne r{n}."))
+        match n.checked_sub(1).and_then(|k| self.refs.get(k)) {
+            Some(Res::Nb(v)) => Ok(v),
+            Some(Res::Mat(_)) => Err(format!("r{n} est une matrice : ici il faut un nombre.")),
+            None => Err(format!("Il n’y a pas encore de ligne r{n}.")),
+        }
     }
 }
 
@@ -454,7 +482,7 @@ fn reel(z: C) -> R<f64> {
     }
 }
 
-const DIV0: &str = "Division par zéro : ce calcul n’a pas de résultat.";
+pub const DIV0: &str = "Division par zéro : ce calcul n’a pas de résultat.";
 
 pub fn num(e: &E, env: &mut Env) -> R<C> {
     env.payer()?;
@@ -465,6 +493,8 @@ pub fn num(e: &E, env: &mut Env) -> R<C> {
         E::I => c(0.0, 1.0),
         E::Var(x) => env.vars.iter().rev().find(|v| v.0 == *x).map(|v| v.1).ok_or_else(|| inconnue(*x))?,
         E::Ref(n) => env.reference(*n)?.z,
+        E::V(v) => v.z,
+        E::Mat(..) => return Err("Ici il faut un nombre, pas une matrice.".into()),
         E::Neg(a) => -num(a, env)?,
         E::Bin('^', a, b) => {
             let (z, b) = (num(a, env)?, num(b, env)?);
@@ -545,6 +575,8 @@ fn puissance(a: C, b: f64) -> R<C> {
     Ok(c(a.re.powf(b), 0.0))
 }
 
+const MATRICE: &str = "det, transp et rang demandent une matrice.";
+
 fn fonction(f: F, z: C, deg: bool) -> R<C> {
     let vers = |t: f64| if deg { t.to_radians() } else { t };
     let depuis = |t: f64| if deg { t.to_degrees() } else { t };
@@ -556,6 +588,7 @@ fn fonction(f: F, z: C, deg: bool) -> R<C> {
         F::Conj => c(z.re, 0.0 - z.im),
         F::Re => r(z.re),
         F::Im => r(z.im),
+        F::Det | F::Transp | F::Rang => return Err(MATRICE.into()),
         F::Arg if z == c(0.0, 0.0) => return Err("0 n’a pas d’argument.".into()),
         F::Arg => r(depuis(z.im.atan2(z.re))),
         F::Sin => r(vers(reel(z)?).sin()),
@@ -679,6 +712,7 @@ fn fonction_exacte(f: F, x: &X, deg: bool) -> R<Option<X>> {
         F::Conj => Some(x.conj()),
         F::Re => Some(x.partie(false)),
         F::Im => Some(x.partie(true)),
+        F::Det | F::Transp | F::Rang => return Err(MATRICE.into()),
         F::Abs if x.reel() => Some(if x.num().re < 0.0 { x.neg() } else { x.clone() }),
         F::Abs => {
             let (a, b) = (x.partie(false), x.partie(true));
@@ -710,6 +744,8 @@ pub fn exacte(e: &E, env: &mut Env) -> R<Option<X>> {
         E::I => Some(X::i()),
         E::Var(x) => env.vx.iter().rev().find(|v| v.0 == *x).map(|v| v.1.clone()),
         E::Ref(n) => env.reference(*n)?.x.clone(),
+        E::V(v) => v.x.clone(),
+        E::Mat(..) => None,
         E::Neg(a) => exacte(a, env)?.map(|a| a.neg()),
         E::Bin(op, a, b) => {
             let (a, b) = (exacte(a, env)?, exacte(b, env)?);
@@ -878,8 +914,13 @@ pub fn evaluer(e: &E, env: &mut Env) -> R<Val> {
     Ok(Val::approx(z))
 }
 
-pub fn calculer(r: &Row, deg: bool, refs: &[Val]) -> R<Val> {
-    evaluer(&analyser(r)?, &mut Env::new(deg, refs))
+pub fn calculer(r: &Row, deg: bool, refs: &[Res]) -> R<Res> {
+    let mut env = Env::new(deg, refs);
+    Ok(match reduire(&analyser(r)?, &mut env)? {
+        Forme::N(e) => Res::Nb(evaluer(&e, &mut env)?),
+        Forme::M(m) if m.v.iter().all(|v| v.z.fini()) => Res::Mat(m),
+        Forme::M(_) => return Err("Ce résultat est trop grand pour être calculé.".into()),
+    })
 }
 
 #[cfg(test)]
@@ -889,7 +930,7 @@ mod tests {
 
     fn res(t: &str, deg: bool) -> String {
         let r = lire(t);
-        match calculer(&r, deg, &[Val::exact(X::int(792))]) {
+        match calculer(&r, deg, &[Res::Nb(Val::exact(X::int(792)))]) {
             Ok(v) => {
                 let (s, p, _) = v.ecrire(contient_virgule(&r));
                 format!("{s} {p}").replace('\u{202f}', " ")

@@ -7,10 +7,25 @@ pub enum Sorte {
     Som,
     Der,
     Ind,
+    Bar,
+    Mat(usize, usize),
+    Sys(usize),
 }
 use Sorte::*;
 
-const SORTES: [(Sorte, char, usize); 7] = [(Frac, 'f', 2), (Exp, 'p', 1), (Rac, 'r', 1), (Int, 'i', 3), (Som, 's', 3), (Der, 'd', 2), (Ind, 'b', 1)];
+const SORTES: [(Sorte, char, usize); 8] = [(Frac, 'f', 2), (Exp, 'p', 1), (Rac, 'r', 1), (Int, 'i', 3), (Som, 's', 3), (Der, 'd', 2), (Ind, 'b', 1), (Bar, 'o', 1)];
+
+pub const COTE_MAX: usize = 6;
+
+impl Sorte {
+    fn cases(self) -> usize {
+        match self {
+            Mat(l, c) => l * c,
+            Sys(n) => n,
+            _ => SORTES.iter().find(|x| x.0 == self).map_or(1, |x| x.2),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
@@ -21,7 +36,7 @@ use Item::{B, C};
 pub type Row = Vec<Item>;
 pub type Chemin = Vec<(usize, usize)>;
 
-pub const NOMS: [&str; 16] = ["arcsin", "arccos", "arctan", "conj", "sin", "cos", "tan", "log", "exp", "abs", "arg", "ln", "Re", "Im", "√", "r"];
+pub const NOMS: [&str; 19] = ["arcsin", "arccos", "arctan", "transp", "rang", "det", "conj", "sin", "cos", "tan", "log", "exp", "abs", "arg", "ln", "Re", "Im", "√", "r"];
 
 pub fn nom_en(r: &[Item], p: usize) -> Option<&'static str> {
     NOMS.into_iter().find(|n| {
@@ -36,8 +51,14 @@ pub fn lire(t: &str) -> Row {
             match ch {
                 '}' => break,
                 '\\' => {
-                    let Some(&(sorte, _, n)) = it.next().and_then(|l| SORTES.iter().find(|s| s.1 == l)) else { continue };
-                    let cases = (0..n)
+                    let chiffre = |it: &mut std::iter::Peekable<std::str::Chars>| it.next_if(|c| ('1'..='6').contains(c)).and_then(|c| c.to_digit(10)).map(|n| n as usize);
+                    let sorte = match it.next() {
+                        Some('m') => chiffre(it).and_then(|l| Some(Mat(l, chiffre(it)?))),
+                        Some('y') => chiffre(it).map(Sys),
+                        l => SORTES.iter().find(|s| Some(s.1) == l).map(|s| s.0),
+                    };
+                    let Some(sorte) = sorte else { continue };
+                    let cases = (0..sorte.cases())
                         .map(|_| if it.next_if_eq(&'{').is_some() { suite(it) } else { vec![] })
                         .collect();
                     r.push(B(sorte, cases));
@@ -55,7 +76,11 @@ pub fn ecrire(r: &[Item]) -> String {
         .map(|it| match it {
             C(ch) => ch.to_string(),
             B(s, cases) => {
-                let lettre = SORTES.iter().find(|x| x.0 == *s).map_or('f', |x| x.1);
+                let lettre = match s {
+                    Mat(l, c) => format!("m{l}{c}"),
+                    Sys(n) => format!("y{n}"),
+                    _ => SORTES.iter().find(|x| x.0 == *s).map_or('f', |x| x.1).to_string(),
+                };
                 format!("\\{lettre}{}", cases.iter().map(|k| format!("{{{}}}", ecrire(k))).collect::<String>())
             }
         })
@@ -74,6 +99,9 @@ pub fn texte(r: &[Item]) -> String {
             B(Som, k) => format!("somme pour n de {} à {} de {}", texte(&k[0]), texte(&k[1]), texte(&k[2])),
             B(Der, k) => format!("dérivée de {} en x = {}", texte(&k[0]), texte(&k[1])),
             B(Ind, k) => texte(&k[0]),
+            B(Bar, k) => format!("{} barre", texte(&k[0])),
+            B(Mat(_, c), k) => format!("[{}]", k.chunks(*c).map(|l| l.iter().map(|r| texte(r)).collect::<Vec<_>>().join(" ; ")).collect::<Vec<_>>().join(" | ")),
+            B(Sys(_), k) => k.iter().map(|r| texte(r)).collect::<Vec<_>>().join(" ; "),
         })
         .collect()
 }
@@ -108,13 +136,96 @@ pub struct Curseur {
 pub struct Saisie {
     pub row: Row,
     pub curseur: Curseur,
+    pub liste: bool,
     passe: Vec<(Row, Curseur)>,
 }
 
 const PROFONDEUR: usize = 12;
 const LONGUEUR: usize = 400;
+const LONGUEUR_LISTE: usize = 4000;
 
 impl Saisie {
+    pub fn avec(row: Row) -> Saisie {
+        Saisie { curseur: Curseur { chemin: vec![], pos: row.len() }, row, ..Default::default() }
+    }
+
+    pub fn liste() -> Saisie {
+        Saisie { liste: true, ..Default::default() }
+    }
+
+    fn longueur(&self) -> usize {
+        if self.liste { LONGUEUR_LISTE } else { LONGUEUR }
+    }
+
+    pub fn dans_matrice(&self) -> Option<(usize, usize, usize, usize)> {
+        let (mut r, mut trouve) = (&self.row, None);
+        for (n, &(i, k)) in self.curseur.chemin.iter().enumerate() {
+            let B(s, cases) = r.get(i)? else { return None };
+            if let Mat(l, c) = s {
+                trouve = Some((n, *l, *c, k));
+            }
+            r = &cases[k];
+        }
+        trouve
+    }
+
+    pub fn redimensionner(&mut self, ligne: bool, plus: bool) {
+        let Some((n, l, c, k)) = self.dans_matrice() else { return };
+        let cote = if ligne { l } else { c };
+        if cote == if plus { COTE_MAX } else { 1 } {
+            return;
+        }
+        let pos = self.curseur.chemin[n].0;
+        self.curseur = Curseur { chemin: self.curseur.chemin[..n].to_vec(), pos: pos + 1 };
+        let (mut y, mut x) = (k / c, k % c);
+        let B(sorte, cases) = &mut self.courante()[pos] else { return };
+        let mut t: Vec<Vec<Row>> = cases.chunks(c).map(<[Row]>::to_vec).collect();
+        match (ligne, plus) {
+            (true, true) => {
+                (y, x) = (y + 1, 0);
+                t.insert(y, vec![vec![]; c]);
+            }
+            (true, false) => {
+                t.remove(y);
+                y = y.min(l - 2);
+            }
+            (false, true) => {
+                x += 1;
+                t.iter_mut().for_each(|r| r.insert(x, vec![]));
+            }
+            (false, false) => {
+                t.iter_mut().for_each(|r| {
+                    r.remove(x);
+                });
+                x = x.min(c - 2);
+            }
+        }
+        let (l, c) = (t.len(), t[0].len());
+        *sorte = Mat(l, c);
+        *cases = t.into_iter().flatten().collect();
+        self.entrer(y * c + x, true);
+    }
+
+    fn point_virgule(&mut self) {
+        if let Some((n, l, c, k)) = self.dans_matrice() {
+            if k / c + 1 < l {
+                let pos = self.curseur.chemin[n].0;
+                self.curseur = Curseur { chemin: self.curseur.chemin[..n].to_vec(), pos: pos + 1 };
+                self.entrer((k / c + 1) * c, true);
+            } else {
+                self.redimensionner(true, true);
+            }
+        } else if self.liste {
+            if let Some(&(i, _)) = self.curseur.chemin.first() {
+                self.curseur = Curseur { chemin: vec![], pos: i + 1 };
+            }
+            let pos = self.curseur.pos;
+            if pos > 0 && self.row[pos - 1] != C(';') {
+                self.poser(C(';'));
+            }
+        }
+    }
+
     pub fn courante(&mut self) -> &mut Row {
         let mut r = &mut self.row;
         for &(i, k) in &self.curseur.chemin {
@@ -206,8 +317,7 @@ impl Saisie {
             }
             Exp if pos > 0 && matches!(self.courante()[pos - 1], B(Exp, _)) => self.entrer(0, true),
             _ => {
-                let n = SORTES.iter().find(|x| x.0 == s).map_or(1, |x| x.2);
-                self.poser(B(s, vec![vec![]; n]));
+                self.poser(B(s, vec![vec![]; s.cases()]));
                 self.entrer(0, false);
             }
         }
@@ -237,7 +347,7 @@ impl Saisie {
             self.taper('^');
             return self.taper(['a', 'e', 'i', 'o', 'u'][k]);
         }
-        if self.courante().len() >= LONGUEUR {
+        if self.courante().len() >= self.longueur() {
             return;
         }
         match ch {
@@ -254,6 +364,8 @@ impl Saisie {
             '-' => self.poser(C('−')),
             ':' => self.poser(C('÷')),
             '.' => self.poser(C(',')),
+            ';' => self.point_virgule(),
+            ' ' if self.liste && self.curseur.chemin.is_empty() => self.point_virgule(),
             ' ' => {
                 if !self.curseur.chemin.is_empty() {
                     self.curseur.pos = self.courante().len();
@@ -271,21 +383,39 @@ impl Saisie {
     fn raccourci(&mut self) {
         let pos = self.curseur.pos;
         let avant: String = self.courante()[..pos].iter().map(|x| if let C(c) = x { *c } else { ' ' }).collect();
-        for (mot, par) in [("pi", 'π'), ("rac", '√'), ("sqrt", '√'), ("int", '∫'), ("som", 'Σ'), ("der", 'd')] {
+        for (mot, par) in [("pi", 'π'), ("rac", '√'), ("sqrt", '√'), ("int", '∫'), ("som", 'Σ'), ("der", 'd'), ("mat", 'm')] {
             if avant.ends_with(mot) && !avant.ends_with("expi") {
                 self.courante().drain(pos - mot.len()..pos);
                 self.curseur.pos -= mot.len();
-                if par == 'd' { self.bloc(Der) } else { self.taper(par) }
+                match par {
+                    'd' => self.bloc(Der),
+                    'm' => self.bloc(Mat(2, 2)),
+                    _ => self.taper(par),
+                }
                 return;
             }
         }
     }
 
     pub fn coller(&mut self, t: &str) {
-        let t: String = t.trim().chars().take(LONGUEUR).collect();
+        let max = self.longueur();
+        let t: String = t.trim().chars().take(max).collect();
+        if self.liste {
+            let virgule = if t.contains('.') { "," } else { ", " };
+            let t = t.replace(virgule, ";");
+            for v in t.split([';', '\n', '\r', '\t', ' ']).filter(|v| !v.is_empty()) {
+                self.point_virgule();
+                for it in depuis_texte(&v.chars().collect::<Vec<_>>(), 0) {
+                    if self.row.len() < max {
+                        self.poser(it);
+                    }
+                }
+            }
+            return;
+        }
         let t = t.replace("sqrt", "√").replace("pi", "π").replace("**", "^");
         for it in depuis_texte(&t.chars().collect::<Vec<_>>(), 0) {
-            if self.courante().len() < LONGUEUR {
+            if self.courante().len() < max {
                 self.poser(it);
             }
         }
@@ -334,6 +464,8 @@ impl Saisie {
                 (Frac, 1, true) | (Int | Som, 2, false) => Some(0),
                 (Frac, 0, false) | (Int | Som, 0 | 2, true) => Some(1),
                 (Int | Som, 1, false) => Some(0),
+                (Mat(_, c), k, true) => k.checked_sub(*c),
+                (Mat(l, c), k, false) => Some(k + c).filter(|k| *k < l * c),
                 _ => None,
             };
             if let Some(c) = cible {
@@ -364,6 +496,19 @@ impl Saisie {
                 }
             }
         } else if let Some((i, k)) = self.curseur.chemin.pop() {
+            if let B(Mat(..), cases) = &self.courante()[i] {
+                let vide = cases.iter().all(Vec::is_empty);
+                self.curseur.pos = i + 1;
+                if k > 0 {
+                    self.entrer(k - 1, true);
+                } else {
+                    self.curseur.pos = i;
+                    if vide {
+                        self.courante().remove(i);
+                    }
+                }
+                return;
+            }
             let B(_, cases) = self.courante().remove(i) else { return };
             self.curseur.pos = i + cases[..k].iter().map(Vec::len).sum::<usize>();
             self.courante().splice(i..i, cases.into_iter().flatten());
@@ -461,11 +606,41 @@ mod tests {
             ("12<<a", "a12"),
             ("/1>2 +3", "\\f{1}{2}+3"),
             ("2.5*3", "2,5×3"),
+            ("mat1 2 3 4 +1", "\\m22{1}{2}{3}{4}+1"),
+            ("mat1 2;3 4;5", "\\m32{1}{2}{3}{4}{5}{}"),
+            ("mat1 2<<##", "\\m22{}{2}{}{}"),
+            ("mat#", ""),
+            ("det(mat1 2 3 4)+1", "det(\\m22{1}{2}{3}{4})+1"),
+            ("1;2", "12"),
         ] {
             let s = tape(touches);
             assert_eq!(ecrire(&s.row), attendu, "{touches}");
             assert_eq!(lire(attendu), s.row);
         }
+    }
+
+    #[test]
+    fn listes_et_matrices() {
+        let mut s = Saisie::liste();
+        "12 15;;9 1/3;-2 ".chars().for_each(|c| s.taper(c));
+        assert_eq!(ecrire(&s.row), "12;15;9;\\f{1}{3};−2;");
+        for (colle, attendu) in [("1,5\n2\r\n3", "1,5;2;3"), ("1.5, 2.5,3", "1,5;2,5;3"), ("4\t5 ; 6", "4;5;6")] {
+            let mut s = Saisie::liste();
+            s.coller(colle);
+            assert_eq!(ecrire(&s.row), attendu);
+        }
+        let mut s = tape("mat1 2 3 4");
+        s.redimensionner(false, true);
+        s.taper('9');
+        assert_eq!(ecrire(&s.row), "\\m23{1}{2}{}{3}{4}{9}");
+        s.vertical(true);
+        s.taper('8');
+        s.redimensionner(true, false);
+        assert_eq!(ecrire(&s.row), "\\m13{3}{4}{9}");
+        (0..9).for_each(|_| s.redimensionner(false, false));
+        assert_eq!(ecrire(&s.row), "\\m11{3}");
+        (0..9).for_each(|_| s.redimensionner(true, true));
+        assert_eq!(s.dans_matrice().map(|m| (m.1, m.2)), Some((6, 1)));
     }
 
     #[test]
@@ -486,7 +661,7 @@ mod tests {
 
     #[test]
     fn jamais_hors_bornes() {
-        let touches: Vec<char> = "12x/^()+rac<>#<>#int/ som^".chars().collect();
+        let touches: Vec<char> = "12x/^()+rac<>#<>#int/ som^mat;".chars().collect();
         let mut g = 12345u64;
         for _ in 0..300 {
             let mut s = Saisie::default();
@@ -503,6 +678,7 @@ mod tests {
                     k if k == touches.len() + 1 => {
                         s.vertical(g % 2 == 0);
                     }
+                    k if k == touches.len() + 2 && g % 3 == 0 => s.redimensionner(g % 2 == 0, g % 5 < 3),
                     k if k == touches.len() + 2 => s.memoriser(),
                     _ => s.annuler(),
                 }

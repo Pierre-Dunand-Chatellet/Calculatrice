@@ -1,5 +1,6 @@
 use crate::calcul::{analyser, bin, exacte, num, polynome, Env, Val, E, R};
 use crate::exact::{c, complexe, nombre, Rat, C, X};
+use crate::matrice::Res;
 use crate::saisie::{Item, Row};
 
 pub enum Etape {
@@ -9,6 +10,10 @@ pub enum Etape {
 use Etape::{Maths, Texte};
 
 pub struct Courbe {
+    f: E,
+    pub inconnue: char,
+    pub depart: [[f64; 2]; 2],
+    pub nuage: Vec<[f64; 2]>,
     pub points: Vec<Option<[f64; 2]>>,
     pub x: [f64; 2],
     pub y: [f64; 2],
@@ -17,6 +22,7 @@ pub struct Courbe {
 
 pub struct Resolution {
     pub inconnue: char,
+    pub noms: Vec<String>,
     pub etapes: Vec<Etape>,
     pub solutions: Vec<Val>,
     pub verdict: String,
@@ -28,12 +34,46 @@ pub struct Reglages<'a> {
     pub deg: bool,
     pub complexes: bool,
     pub rayon: f64,
-    pub refs: &'a [Val],
+    pub refs: &'a [Res],
 }
 
 const AFFICHEES: usize = 12;
+pub const PLUSIEURS: &str = "Plusieurs inconnues";
 
-pub fn resoudre(r: &Row, o: &Reglages) -> R<Resolution> {
+impl Courbe {
+    pub fn nouvelle(f: E, inconnue: char, x: [f64; 2], y: [f64; 2], racines: Vec<(f64, String, bool)>, nuage: Vec<[f64; 2]>, env: &mut Env) -> Courbe {
+        let points = echantillon(&f, inconnue, x, env);
+        Courbe { f, inconnue, depart: [x, y], nuage, points, x, y, racines }
+    }
+
+    pub fn cadrer(&mut self, x: [f64; 2], y: [f64; 2], env: &mut Env) {
+        let correct = |b: [f64; 2]| {
+            let (l, m) = (b[1] - b[0], b[0].abs().max(b[1].abs()));
+            l.is_finite() && m < 1e12 && l > 1e-9 * m.max(1e-3)
+        };
+        if correct(x) && correct(y) {
+            (self.x, self.y) = (x, y);
+            self.points = echantillon(&self.f, self.inconnue, x, env);
+        }
+    }
+}
+
+fn echantillon(f: &E, x: char, bornes: [f64; 2], env: &mut Env) -> Vec<Option<[f64; 2]>> {
+    env.vars.push((x, c(0.0, 0.0)));
+    let k = env.vars.len() - 1;
+    let n = if f.lourde() { 120 } else { 900 };
+    let points = (0..=n)
+        .map(|j| {
+            let t = bornes[0] + (bornes[1] - bornes[0]) * j as f64 / n as f64;
+            env.vars[k].1 = c(t, 0.0);
+            num(f, env).ok().filter(|z| z.im.abs() <= 1e-12 * z.re.abs().max(1e-3) && z.re.is_finite()).map(|z| [t, z.re])
+        })
+        .collect();
+    env.vars.pop();
+    points
+}
+
+pub fn separer(r: &Row) -> R<(E, bool)> {
     let egal: Vec<usize> = (0..r.len()).filter(|&k| r[k] == Item::C('=')).collect();
     let (g, d) = match egal[..] {
         [] => (analyser(r)?, E::Nb(Rat::int(0))),
@@ -41,7 +81,11 @@ pub fn resoudre(r: &Row, o: &Reglages) -> R<Resolution> {
         _ => return Err("Une équation n’a qu’un seul signe =.".into()),
     };
     let droite_nulle = d == E::Nb(Rat::int(0));
-    let f = if droite_nulle { g } else { bin('−', g, d) };
+    Ok((if droite_nulle { g } else { bin('−', g, d) }, droite_nulle))
+}
+
+pub fn resoudre(r: &Row, o: &Reglages) -> R<Resolution> {
+    let (f, droite_nulle) = separer(r)?;
     let mut lettres = vec![];
     f.libres(&mut lettres);
     lettres.sort();
@@ -49,19 +93,22 @@ pub fn resoudre(r: &Row, o: &Reglages) -> R<Resolution> {
     let x = match lettres[..] {
         [x] => x,
         [] => return Err("Il n’y a pas d’inconnue : ajoutez une lettre, par exemple x.".into()),
-        _ => return Err(format!("Une seule inconnue à la fois : ici il y a {}.", lettres.iter().map(char::to_string).collect::<Vec<_>>().join(" et "))),
+        _ => return Err(format!("{PLUSIEURS} ({}) : appuyez sur Entrée pour ajouter une équation.", lettres.iter().map(char::to_string).collect::<Vec<_>>().join(", "))),
     };
-    let mut env = Env::new(o.deg, o.refs);
-    let mut res = match polynome(&f, x, &mut env)? {
-        Some(p) => polynomiale(&f, p, x, droite_nulle, o),
-        None => generale(&f, x, o),
-    }?;
+    let mut res = une_inconnue(&f, x, droite_nulle, o)?;
     let reelles: Vec<&Val> = res.solutions.iter().filter(|v| v.z.im == 0.0).collect();
     res.courbe = tracer(&f, x, &reelles, o, res.intervalle);
     Ok(res)
 }
 
-fn ecrire_val(v: &Val) -> String {
+pub fn une_inconnue(f: &E, x: char, droite_nulle: bool, o: &Reglages) -> R<Resolution> {
+    match polynome(f, x, &mut Env::new(o.deg, o.refs))? {
+        Some(p) => polynomiale(f, p, x, droite_nulle, o),
+        None => generale(f, x, o),
+    }
+}
+
+pub fn ecrire_val(v: &Val) -> String {
     v.ecrire(false).1
 }
 
@@ -83,14 +130,19 @@ fn facteur(v: &Val) -> String {
     if t.starts_with('−') || t.contains(' ') { format!("({t})") } else { t }
 }
 
-fn ecrire_polynome(p: &[Val], x: char) -> String {
+pub fn ecrire_polynome(p: &[Val], x: char) -> String {
+    let lettre = |n: usize| match n {
+        0 => String::new(),
+        1 => x.to_string(),
+        _ => format!("{x}\\p{{{n}}}"),
+    };
+    combinaison(p.iter().enumerate().rev().map(|(n, v)| (v, lettre(n))))
+}
+
+pub fn combinaison<'a>(termes: impl Iterator<Item = (&'a Val, String)>) -> String {
     let mut s = String::new();
-    for (n, v) in p.iter().enumerate().rev().filter(|(_, v)| !v.nul()) {
-        let t = produit(v, &match n {
-            0 => String::new(),
-            1 => x.to_string(),
-            _ => format!("{x}\\p{{{n}}}"),
-        });
+    for (v, nom) in termes.filter(|t| !t.0.nul()) {
+        let t = produit(v, &nom);
         s += &match (s.is_empty(), t.strip_prefix('−')) {
             (true, _) => t,
             (_, Some(t)) => format!(" − {t}"),
@@ -121,7 +173,7 @@ fn polynomiale(f: &E, p: Vec<Val>, x: char, range: bool, o: &Reglages) -> R<Reso
             etapes.push(Texte(format!("{x} disparaît quand on simplifie.")));
             etapes.push(Maths(format!("{} = 0", ecrire_val(&p[0]))));
             let verdict = if vrai { format!("Toujours vrai : toutes les valeurs de {x} conviennent.") } else { "Toujours faux : aucune solution.".into() };
-            return Ok(Resolution { inconnue: x, etapes, solutions, verdict, intervalle: false, courbe: None });
+            return Ok(Resolution { inconnue: x, noms: vec![], etapes, solutions, verdict, intervalle: false, courbe: None });
         }
         2 => {
             etapes.push(Texte(format!("Équation du premier degré : on isole {x}.")));
@@ -170,7 +222,7 @@ fn polynomiale(f: &E, p: Vec<Val>, x: char, range: bool, o: &Reglages) -> R<Reso
     if caches > 0 {
         verdict += &format!(" Choisissez « complexes » pour voir {}.", if caches == 1 { "l’autre".into() } else { format!("les {caches} autres") });
     }
-    Ok(Resolution { inconnue: x, etapes, solutions: uniques, verdict, intervalle: false, courbe: None })
+    Ok(Resolution { inconnue: x, noms: vec![], etapes, solutions: uniques, verdict, intervalle: false, courbe: None })
 }
 
 fn second_degre(p: &[Val], x: char, o: &Reglages, etapes: &mut Vec<Etape>, sol: &mut Vec<Val>) {
@@ -393,7 +445,7 @@ fn generale(f: &E, x: char, o: &Reglages) -> R<Resolution> {
     let mut etapes = vec![
         Texte(format!("Pas de formule toute faite pour cette équation : on cherche les valeurs de {x} où les deux côtés sont égaux.")),
     ];
-    let fini = |etapes: Vec<Etape>, solutions, verdict| Ok(Resolution { inconnue: x, etapes, solutions, verdict, intervalle: true, courbe: None });
+    let fini = |etapes: Vec<Etape>, solutions, verdict| Ok(Resolution { inconnue: x, noms: vec![], etapes, solutions, verdict, intervalle: true, courbe: None });
     let zone = format!("entre {} et {}", nombre(-a, 6), nombre(a, 6));
     if definis == 0 {
         let cause = derniere.map(|e| format!(" {e}")).unwrap_or_default();
@@ -519,14 +571,7 @@ fn tracer(f: &E, x: char, racines: &[&Val], o: &Reglages, limite: bool) -> Optio
     }
     let mut env = Env::new(o.deg, o.refs);
     env.vars.push((x, c(0.0, 0.0)));
-    let n = if f.lourde() { 120 } else { 900 };
-    let points: Vec<Option<[f64; 2]>> = (0..=n)
-        .map(|k| {
-            let t = bornes[0] + (bornes[1] - bornes[0]) * k as f64 / n as f64;
-            env.vars[0].1 = c(t, 0.0);
-            num(f, &mut env).ok().filter(|z| z.im.abs() <= 1e-12 * z.re.abs().max(1e-3) && z.re.is_finite()).map(|z| [t, z.re])
-        })
-        .collect();
+    let points = echantillon(f, x, bornes, &mut env);
     let marge = demi * 0.86;
     let mut ys: Vec<f64> = points.iter().flatten().filter(|p| (p[0] - m).abs() <= marge).map(|p| p[1]).collect();
     if ys.len() < 5 {
@@ -543,7 +588,8 @@ fn tracer(f: &E, x: char, racines: &[&Val], o: &Reglages, limite: bool) -> Optio
         y(r + demi * 0.01) >= y(r - demi * 0.01)
     };
     let racines = racines.iter().map(|v| (v.z.re, etiquette(v), pente(v.z.re))).collect();
-    Some(Courbe { points, x: bornes, y: [bas - h * 0.15, haut + h * 0.15], racines })
+    let y = [bas - h * 0.15, haut + h * 0.15];
+    Some(Courbe { f: f.clone(), inconnue: x, depart: [bornes, y], nuage: vec![], points, x: bornes, y, racines })
 }
 
 fn etiquette(v: &Val) -> String {

@@ -3,15 +3,20 @@
 mod calcul;
 mod equation;
 mod exact;
+mod matrice;
 mod rendu;
 mod saisie;
+mod stats;
+mod systeme;
 
-use calcul::{calculer, Val};
+use calcul::{calculer, Env, Val};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Event, FontFamily, FontId, Id, Key, Margin, Painter, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
-use equation::{resoudre, Courbe, Etape, Reglages, Resolution};
+use equation::{Courbe, Etape, Reglages, Resolution, PLUSIEURS};
 use exact::nombre;
+use matrice::Res;
 use rendu::{ajustee, rangee, Boite};
-use saisie::{contient_virgule, ecrire, fermer, lire, texte, Row, Saisie, Sorte};
+use saisie::{contient_virgule, ecrire, fermer, lire, texte, Item, Row, Saisie, Sorte};
+use stats::Stats;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,12 +36,13 @@ const DROITE: f32 = 32.0;
 enum Mode {
     Calcul,
     Equation,
+    Stats,
 }
 
 struct Ligne {
     row: Row,
     deg: bool,
-    val: Result<Val, String>,
+    val: Result<Res, String>,
 }
 
 struct Capture {
@@ -49,6 +55,8 @@ struct Capture {
 enum Action {
     Taper(&'static str),
     Bloc(Sorte),
+    Taille(bool, bool),
+    Ligne,
     Plus,
 }
 
@@ -87,13 +95,26 @@ const PLUS: [Touche; 12] = [
     (")", Action::Taper(")"), "Fermer la parenthèse"),
 ];
 
-const EQUATION: [Touche; 12] = [
+const MATRICE: [Touche; 9] = [
+    ("\\m22{a}{b}{c}{d}", Action::Bloc(Sorte::Mat(2, 2)), "Matrice (tapez mat)"),
+    ("A\\p{−1}", Action::Taper("^-1 "), "Inverse d’une matrice (tapez ^−1)"),
+    ("det", Action::Taper("det("), "Déterminant"),
+    ("transp", Action::Taper("transp("), "Transposée : les lignes deviennent les colonnes"),
+    ("rang", Action::Taper("rang("), "Rang d’une matrice"),
+    ("'+ ligne", Action::Taille(true, true), "Ajouter une ligne à la matrice (tapez ;)"),
+    ("'− ligne", Action::Taille(true, false), "Enlever la ligne du curseur"),
+    ("'+ col.", Action::Taille(false, true), "Ajouter une colonne à la matrice"),
+    ("'− col.", Action::Taille(false, false), "Enlever la colonne du curseur"),
+];
+
+const EQUATION: [Touche; 13] = [
     ("x", Action::Taper("x"), "Inconnue (n’importe quelle lettre convient)"),
     ("x\\p{2}", Action::Taper("²"), "Au carré (tapez ²)"),
     ("x\\p{n}", Action::Taper("^"), "Puissance (tapez ^)"),
     ("\\r{\u{2002}}", Action::Taper("√"), "Racine carrée (tapez rac)"),
     ("\\f{a}{b}", Action::Taper("/"), "Fraction (tapez /)"),
     ("=", Action::Taper("="), "Égal"),
+    ("{", Action::Ligne, "Système : ajouter une équation (tapez Entrée)"),
     ("sin", Action::Taper("sin("), "Sinus"),
     ("cos", Action::Taper("cos("), "Cosinus"),
     ("ln", Action::Taper("ln("), "Logarithme népérien"),
@@ -107,14 +128,19 @@ struct App {
     feuille: Vec<Ligne>,
     corbeille: Vec<Ligne>,
     calcul: Saisie,
-    equation: Saisie,
+    equations: Vec<Saisie>,
+    stats: [Saisie; 3],
+    actif: usize,
+    deux: bool,
+    suivre: bool,
     deg: bool,
     complexes: bool,
     rayon: f64,
-    apercu: Option<Val>,
+    apercu: Option<Res>,
     resolution: Option<Resolution>,
+    stat: Option<Stats>,
     erreur: Option<String>,
-    info: Option<&'static str>,
+    info: Option<String>,
     plus: bool,
     rappel: Option<usize>,
     saisir: bool,
@@ -127,28 +153,38 @@ fn fichier_feuille() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Calculatrice").join("feuille.txt"))
 }
 
-fn valeurs(f: &[Ligne]) -> Vec<Val> {
-    f.iter().map(|l| l.val.clone().unwrap_or(Val::approx(exact::c(f64::NAN, 0.0)))).collect()
+fn valeurs(f: &[Ligne]) -> Vec<Res> {
+    f.iter().map(|l| l.val.clone().unwrap_or(Res::Nb(Val::approx(exact::c(f64::NAN, 0.0))))).collect()
 }
 
-fn sauver(deg: bool, f: &[Ligne]) -> String {
+const SERIES: [&str; 3] = ["x", "n", "y"];
+
+fn sauver(deg: bool, f: &[Ligne], series: &[Saisie; 3]) -> String {
     let mut s = String::from(if deg { "deg\n" } else { "rad\n" });
     for l in f {
         s += &format!("{}\t{}\n", if l.deg { "deg" } else { "rad" }, ecrire(&l.row));
     }
+    for (nom, serie) in SERIES.iter().zip(series).filter(|(_, s)| !s.row.is_empty()) {
+        s += &format!("{nom}\t{}\n", ecrire(&serie.row));
+    }
     s
 }
 
-fn charger(t: &str) -> (bool, Vec<Ligne>) {
+fn charger(t: &str) -> (bool, Vec<Ligne>, [Saisie; 3]) {
     let mut lignes = t.lines();
     let deg = lignes.next() == Some("deg");
     let mut f: Vec<Ligne> = vec![];
+    let mut series = [(); 3].map(|_| Saisie::liste());
     for (d, row) in lignes.filter_map(|l| l.split_once('\t')) {
+        if let Some(k) = SERIES.iter().position(|s| *s == d) {
+            series[k].remplacer(lire(row));
+            continue;
+        }
         let (deg, row) = (d == "deg", lire(row));
         let val = calculer(&row, deg, &valeurs(&f));
         f.push(Ligne { row, deg, val });
     }
-    (deg, f)
+    (deg, f, series)
 }
 
 impl App {
@@ -183,22 +219,28 @@ impl App {
             s.visuals.popup_shadow = egui::Shadow::NONE;
             s.spacing.item_spacing = vec2(0.0, 0.0);
             s.animation_time = 0.0;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
             s.interaction.tooltip_delay = 0.4;
         });
 
         let fichier = if capture.is_some() { None } else { fichier_feuille() };
-        let (deg, feuille) = fichier.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map_or((false, vec![]), |t| charger(&t));
+        let (deg, feuille, stats) = charger(&fichier.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default());
         App {
             mode: Mode::Calcul,
             feuille,
             corbeille: vec![],
             calcul: Saisie::default(),
-            equation: Saisie::default(),
+            equations: vec![Saisie::default()],
+            stats,
+            actif: 0,
+            deux: false,
+            suivre: false,
             deg,
             complexes: false,
             rayon: 10.0,
             apercu: None,
             resolution: None,
+            stat: None,
             erreur: None,
             info: None,
             plus: false,
@@ -212,16 +254,64 @@ impl App {
 
     fn enregistrer(&mut self) {
         let Some(f) = &self.fichier else { return };
-        let ecrit = f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(f, sauver(self.deg, &self.feuille)));
+        let ecrit = f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(f, sauver(self.deg, &self.feuille, &self.stats)));
         if ecrit.is_err() {
-            self.info = Some("La feuille n’a pas pu être enregistrée sur le disque.");
+            self.info = Some("La feuille n’a pas pu être enregistrée sur le disque.".into());
         }
     }
 
     fn saisie(&mut self) -> &mut Saisie {
         match self.mode {
             Mode::Calcul => &mut self.calcul,
-            Mode::Equation => &mut self.equation,
+            Mode::Equation => &mut self.equations[self.actif],
+            Mode::Stats => &mut self.stats[[0, if self.deux { 2 } else { 1 }][self.actif]],
+        }
+    }
+
+    fn contenu(&self) -> Vec<Row> {
+        let rangees = |s: &[Saisie]| s.iter().map(|s| s.row.clone()).collect();
+        match self.mode {
+            Mode::Calcul => vec![self.calcul.row.clone()],
+            Mode::Equation => rangees(&self.equations),
+            Mode::Stats => rangees(&self.stats),
+        }
+    }
+
+    fn aller(&mut self, k: usize) {
+        self.actif = k;
+        self.saisir = true;
+    }
+
+    fn nouvelle_ligne(&mut self) {
+        if self.mode != Mode::Equation || self.equations[self.actif].row.is_empty() {
+            return;
+        }
+        let k = self.actif + 1;
+        if self.equations.get(k).is_none_or(|s| !s.row.is_empty()) {
+            if self.equations.len() == systeme::MAX {
+                self.info = Some(format!("Un système va jusqu’à {} équations.", systeme::MAX));
+                return;
+            }
+            self.equations.insert(k, Saisie::default());
+        }
+        self.aller(k);
+    }
+
+    fn retirer_ligne(&mut self) -> bool {
+        let vide = self.mode == Mode::Equation && self.equations.len() > 1 && self.equations[self.actif].row.is_empty();
+        if vide {
+            self.equations.remove(self.actif);
+            self.aller(self.actif.saturating_sub(1));
+            self.saisie().bord(true);
+        }
+        vide
+    }
+
+    fn voisine(&mut self, haut: bool) {
+        let n = if self.mode == Mode::Equation { self.equations.len() } else { 2 };
+        let k = if haut { self.actif.checked_sub(1) } else { Some(self.actif + 1).filter(|k| *k < n) };
+        if let Some(k) = k {
+            self.aller(k);
         }
     }
 
@@ -233,13 +323,41 @@ impl App {
                 self.apercu = if self.calcul.row.is_empty() { None } else { calculer(&self.calcul.row, self.deg, &valeurs(&self.feuille)).ok() };
             }
             Mode::Equation => {
-                self.resolution = if self.equation.row.contains(&saisie::Item::C('=')) { self.resolue().ok() } else { None };
+                self.resolution = None;
+                if self.equations.iter().all(|s| s.row.is_empty() || s.row.contains(&Item::C('='))) && !self.equations.iter().all(|s| s.row.is_empty()) {
+                    match self.resolue() {
+                        Ok(r) => self.resolution = Some(r),
+                        Err(e) if e.starts_with(PLUSIEURS) || e.contains("ystème") => self.info = Some(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+            Mode::Stats => {
+                self.stat = None;
+                if self.contenu().iter().any(|r| !r.is_empty()) {
+                    match self.statistiques() {
+                        Ok(s) => self.stat = Some(s),
+                        Err(e) => self.info = Some(e),
+                    }
+                }
             }
         }
     }
 
     fn resolue(&self) -> Result<Resolution, String> {
-        resoudre(&self.equation.row, &Reglages { deg: self.deg, complexes: self.complexes, rayon: self.rayon * self.unite(), refs: &valeurs(&self.feuille) })
+        let refs = valeurs(&self.feuille);
+        let o = Reglages { deg: self.deg, complexes: self.complexes, rayon: self.rayon * self.unite(), refs: &refs };
+        let lignes: Vec<&Row> = self.equations.iter().map(|s| &s.row).filter(|r| !r.is_empty()).collect();
+        match lignes[..] {
+            [r] => equation::resoudre(r, &o),
+            _ => systeme::resoudre(&lignes, &o),
+        }
+    }
+
+    fn statistiques(&self) -> Result<Stats, String> {
+        let refs = valeurs(&self.feuille);
+        let [x, n, y] = &self.stats;
+        if self.deux { stats::deux(&x.row, &y.row, &refs) } else { stats::une(&x.row, &n.row, &refs) }
     }
 
     fn unite(&self) -> f64 {
@@ -266,9 +384,10 @@ impl App {
                 Err(e) => self.erreur = Some(e),
             },
             Mode::Equation => match self.resolue() {
-                Ok(r) => self.resolution = Some(r),
-                Err(e) => self.erreur = Some(e),
+                Err(e) if !e.starts_with(PLUSIEURS) => self.erreur = Some(e),
+                _ => self.nouvelle_ligne(),
             },
+            Mode::Stats => self.aller(1 - self.actif),
         }
     }
 
@@ -300,8 +419,9 @@ impl App {
     }
 
     fn clavier(&mut self, ctx: &egui::Context) {
-        let avant = self.saisie().row.clone();
+        let avant = self.contenu();
         for e in ctx.input(|i| i.events.clone()) {
+            self.suivre |= matches!(e, Event::Text(_) | Event::Paste(_) | Event::Key { .. });
             match e {
                 Event::Text(t) => {
                     self.saisie().memoriser();
@@ -319,11 +439,16 @@ impl App {
                     Key::ArrowRight | Key::Tab => self.saisie().droite(),
                     Key::ArrowUp | Key::ArrowDown => {
                         if !self.saisie().vertical(key == Key::ArrowUp) {
-                            self.rappeler(key == Key::ArrowUp);
+                            if self.mode == Mode::Calcul {
+                                self.rappeler(key == Key::ArrowUp);
+                            } else {
+                                self.voisine(key == Key::ArrowUp);
+                            }
                         }
                     }
                     Key::Home => self.saisie().bord(false),
                     Key::End => self.saisie().bord(true),
+                    Key::Backspace | Key::Escape if self.retirer_ligne() => {}
                     Key::Backspace => {
                         self.saisie().memoriser();
                         self.saisie().effacer();
@@ -341,19 +466,23 @@ impl App {
                 _ => {}
             }
         }
-        if self.saisie().row != avant {
+        if self.contenu() != avant {
             self.change();
         }
     }
 
     fn copier(&mut self, ctx: &egui::Context) {
         let t = match self.mode {
-            Mode::Calcul => self.apercu.as_ref().or(self.feuille.last().and_then(|l| l.val.as_ref().ok())).map(|v| texte(&lire(&v.ecrire(false).1))),
-            Mode::Equation => self.resolution.as_ref().map(|r| r.solutions.iter().map(|v| texte(&lire(&v.ecrire(false).1))).collect::<Vec<_>>().join(" ; ")),
+            Mode::Calcul => self.apercu.as_ref().or(self.feuille.last().and_then(|l| l.val.as_ref().ok())).map(Res::copie),
+            Mode::Equation => self.resolution.as_ref().map(|r| {
+                let nom = |k: usize| r.noms.get(k).map_or(String::new(), |n| format!("{} = ", texte(&lire(n))));
+                r.solutions.iter().enumerate().map(|(k, v)| format!("{}{}", nom(k), texte(&lire(&v.ecrire(false).1)))).collect::<Vec<_>>().join(" ; ")
+            }),
+            Mode::Stats => self.stat.as_ref().map(|s| s.lignes.iter().map(|(nom, _, v)| format!("{nom}\t{}", texte(&lire(&stats::ecrire(v).1)))).collect::<Vec<_>>().join("\n")),
         };
         if let Some(t) = t.filter(|t| !t.is_empty()) {
             ctx.copy_text(t.replace('\u{202f}', "").replace('−', "-"));
-            self.info = Some("Résultat copié.");
+            self.info = Some("Résultat copié.".into());
         }
     }
 
@@ -361,9 +490,11 @@ impl App {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.add_space(GAUCHE);
-            for (m, nom) in [(Mode::Calcul, "Calcul"), (Mode::Equation, "Équation")] {
+            for (m, nom) in [(Mode::Calcul, "Calcul"), (Mode::Equation, "Équation"), (Mode::Stats, "Statistiques")] {
                 if mot(ui, nom, 17.0, self.mode == m, true).clicked() {
+                    self.enregistrer();
                     self.mode = m;
+                    self.actif = 0;
                     self.erreur = None;
                     self.info = None;
                     self.saisir = true;
@@ -383,6 +514,13 @@ impl App {
                     }
                     avant != *v
                 };
+                if self.mode == Mode::Stats {
+                    if bascule(ui, "une variable", "deux variables", &mut self.deux) {
+                        self.aller(0);
+                        self.change();
+                    }
+                    return;
+                }
                 let angle = bascule(ui, "rad", "deg", &mut self.deg);
                 ui.add_space(14.0);
                 let mut change = angle;
@@ -412,23 +550,28 @@ impl App {
         ui.add_space(6.0);
     }
 
-    fn champ(&mut self, ui: &mut Ui, rect: Rect, taille: f32, nom: &str) {
-        let id = Id::unique("champ");
+    fn champ(&mut self, ui: &mut Ui, rect: Rect, taille: f32, nom: &str, k: usize) {
+        let id = id_champ(k);
         let rep = ui.interact(rect, id, Sense::click());
-        if self.saisir || ui.memory(|m| m.focused().is_none()) {
+        if self.actif == k && (self.saisir || ui.memory(|m| m.focused().is_none())) {
             rep.request_focus();
             self.saisir = false;
         }
+        let clic = rep.interact_pointer_pos().filter(|_| rep.clicked());
+        if clic.is_some() || (!self.saisir && ui.memory(|m| m.has_focus(id))) {
+            self.actif = k;
+        }
+        let (suivre, actif) = (self.suivre, std::mem::replace(&mut self.actif, k));
         let s = self.saisie();
-        let p = ui.painter().with_clip_rect(rect.expand2(vec2(4.0, 2.0)));
-        let b = ajustee(&p, &s.row, taille, rect.width() - 6.0, taille * 0.5);
+        let p = ui.painter().with_clip_rect(rect.expand2(vec2(4.0, 2.0)).intersect(ui.clip_rect()));
+        let b = boite_saisie(&p, s, taille, rect.width() - 6.0);
         let base_y = rect.center().y + (b.h - b.b) / 2.0;
         let mut base = pos2(rect.left(), base_y);
         if let Some(a) = b.arret(&s.curseur) {
             base.x -= (a.x - rect.width() + 8.0).max(0.0);
         }
-        if rep.clicked() {
-            if let Some(a) = rep.interact_pointer_pos().and_then(|q| b.plus_proche(q - base)) {
+        if let Some(q) = clic {
+            if let Some(a) = b.plus_proche(q - base) {
                 s.curseur = a.curseur.clone();
             }
             rep.request_focus();
@@ -438,11 +581,15 @@ impl App {
             if let Some(a) = b.arret(&s.curseur) {
                 let x = base.x + a.x + 1.0;
                 p.line_segment([pos2(x, base.y + a.haut), pos2(x, base.y + a.bas)], Stroke::new(2.0, ROUGE));
+                if suivre && s.liste {
+                    ui.scroll_to_rect(Rect::from_min_max(pos2(x, base.y + a.haut - 8.0), pos2(x, base.y + a.bas + 8.0)), None);
+                }
             }
             let tab = !s.curseur.chemin.is_empty();
             ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab, horizontal_arrows: true, vertical_arrows: true, escape: true }));
         }
         let contenu = texte(&s.row);
+        self.actif = actif;
         rep.on_hover_cursor(egui::CursorIcon::Text).widget_info(|| {
             let mut w = WidgetInfo::text_edit(true, &contenu, &contenu, "");
             w.label = Some(nom.into());
@@ -451,13 +598,14 @@ impl App {
     }
 
     fn message(&self, ui: &mut Ui) {
-        let (t, couleur) = match (&self.erreur, self.info) {
+        let (t, couleur) = match (&self.erreur, &self.info) {
             (Some(e), _) => (e.as_str(), ROUGE),
-            (_, Some(i)) => (i, GRIS),
+            (_, Some(i)) => (i.as_str(), GRIS),
             _ => ("", GRIS),
         };
         ui.horizontal(|ui| {
             ui.set_min_height(24.0);
+            ui.set_max_width(ui.available_width() - DROITE);
             ui.add_space(GAUCHE);
             ui.add(egui::Label::new(egui::RichText::new(t).size(14.5).color(couleur)).truncate());
         });
@@ -465,7 +613,13 @@ impl App {
 
     fn palette(&mut self, ui: &mut Ui) {
         let touches: &[Touche] = if self.mode == Mode::Calcul { &CALCUL } else { &EQUATION };
-        let rangees: &[&[Touche]] = if self.plus { &[touches, &PLUS] } else { &[touches] };
+        let mut rangees: Vec<&[Touche]> = vec![touches];
+        if self.plus {
+            rangees.push(&PLUS);
+        }
+        if self.mode == Mode::Calcul && (self.plus || self.calcul.dans_matrice().is_some()) {
+            rangees.push(&MATRICE);
+        }
         for r in rangees {
             let (zone, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
             let (x0, l) = (zone.left() + GAUCHE - 10.0, (zone.width() - GAUCHE - DROITE + 20.0) / r.len() as f32);
@@ -473,24 +627,41 @@ impl App {
                 let c = Rect::from_min_size(pos2(x0 + k as f32 * l, zone.top()), vec2(l, 42.0)).shrink2(vec2(1.0, 1.0));
                 let rep = ui.interact(c, ui.scope_id().with((dessin, r.len())), Sense::click());
                 fond_bouton(ui, c, &rep, matches!(action, Action::Plus) && self.plus);
-                let b = rangee(ui.painter(), &lire(dessin), 18.0, &vec![]);
-                let q = pos2(c.center().x - b.l / 2.0, c.center().y + (b.h - b.b) / 2.0);
-                b.peindre(ui.painter(), q, ENCRE);
+                if let Some(t) = dessin.strip_prefix('\'') {
+                    ui.painter().text(c.center(), Align2::CENTER_CENTER, t, FontId::proportional(14.0), ENCRE);
+                } else {
+                    let mut b = rangee(ui.painter(), &lire(dessin), 18.0, &vec![]);
+                    if b.taille().y > 34.0 {
+                        b = rangee(ui.painter(), &lire(dessin), 18.0 * 34.0 / b.taille().y, &vec![]);
+                    }
+                    let q = pos2(c.center().x - b.l / 2.0, c.center().y + (b.h - b.b) / 2.0);
+                    b.peindre(ui.painter(), q, ENCRE);
+                }
                 rep.widget_info(|| WidgetInfo::labeled(Role::Button, true, aide));
                 if rep.on_hover_text(*aide).clicked() {
+                    self.info = None;
+                    self.change();
                     match action {
+                        Action::Ligne => self.nouvelle_ligne(),
+                        Action::Taille(ligne, plus) if self.saisie().dans_matrice().is_some() => {
+                            self.saisie().memoriser();
+                            self.saisie().redimensionner(*ligne, *plus);
+                            self.change();
+                        }
+                        Action::Taille(..) => self.info = Some("Placez d’abord le curseur dans une matrice.".into()),
                         Action::Plus => self.plus = !self.plus,
                         Action::Bloc(s) => {
                             self.saisie().memoriser();
                             self.saisie().bloc(*s);
+                            self.change();
                         }
                         Action::Taper(t) => {
                             self.saisie().memoriser();
                             t.chars().for_each(|ch| self.frapper(ch));
+                            self.change();
                         }
                     }
                     self.saisir = true;
-                    self.change();
                 }
             }
         }
@@ -499,6 +670,7 @@ impl App {
 
     fn vue_calcul(&mut self, root: &mut Ui) {
         let cadre = egui::Frame::new().fill(FOND);
+        let root_h = root.available_height();
         egui::Panel::bottom("saisie").resizable(false).show_separator_line(false).frame(cadre).show(root, |ui| {
             let l = ui.available_width();
             let y = ui.min_rect().top() + 1.0;
@@ -510,21 +682,24 @@ impl App {
                 ajustee(&p, &lire(&format!("{signe} {t}")), 25.0, l * 0.42, 13.0)
             });
             let libre = l - GAUCHE - DROITE - res.as_ref().map_or(0.0, |b| b.l + 24.0);
-            let h = ajustee(&p, &self.calcul.row, 34.0, libre - 6.0, 17.0).taille().y;
+            let (taille, h) = hauteur_saisie(&p, &self.calcul, 34.0, libre - 6.0, root_h * 0.36);
+            let h = h.max(res.as_ref().map_or(0.0, |b| b.taille().y));
             let (zone, _) = ui.allocate_exact_size(vec2(l, (h + 22.0).max(88.0)), Sense::hover());
             if let Some(b) = res {
                 let q = pos2(zone.right() - DROITE - b.l, zone.center().y + (b.h - b.b) / 2.0);
                 b.peindre(&p, q, GRIS);
             }
             let champ = Rect::from_min_size(zone.min + vec2(GAUCHE, 0.0), vec2(libre, zone.height()));
-            self.champ(ui, champ, 34.0, "Calcul");
+            self.champ(ui, champ, taille, "Calcul", 0);
             self.message(ui);
             self.palette(ui);
         });
         egui::CentralPanel::default().frame(cadre).show(root, |ui| {
             if self.feuille.is_empty() {
-                let exemples = [("\\f{12!}{5!×7!}", "factorielles"), ("\\i{0}{1}{x\\p{2}}", "intégrale"), ("(3+2i)(1−i)", "nombres complexes")];
-                if let Some(r) = self.accueil(ui, "Tapez un calcul, puis Entrée. Chaque ligne garde son résultat.", &exemples) {
+                let exemples = [("\\f{12!}{5!×7!}", "factorielles"), ("\\i{0}{1}{x\\p{2}}", "intégrale"), ("(3+2i)(1−i)", "nombres complexes"), ("\\m22{1}{2}{3}{4}\\p{−1}", "matrice")];
+                let consigne = "Tapez un calcul, puis Entrée. Chaque ligne garde son résultat.";
+                let choix = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.accueil(ui, consigne, &exemples)).inner;
+                if let Some(r) = choix {
                     self.calcul.remplacer(r);
                     self.change();
                 }
@@ -587,42 +762,258 @@ impl App {
         egui::CentralPanel::default().frame(cadre).show(root, |ui| {
             let l = ui.available_width();
             let libre = l - GAUCHE - DROITE;
-            let h = ajustee(ui.painter(), &self.equation.row, 38.0, libre - 6.0, 19.0).taille().y;
-            let (zone, _) = ui.allocate_exact_size(vec2(l, (h + 20.0).max(72.0)), Sense::hover());
-            self.champ(ui, Rect::from_min_size(zone.min + vec2(GAUCHE, 0.0), vec2(libre, zone.height())), 38.0, "Équation");
+            let n = self.equations.len();
+            let (base, marge, mini, decale) = if n > 1 { (28.0, 12.0, 46.0, 26.0) } else { (38.0, 20.0, 72.0, 0.0) };
+            let haut = ui.cursor().top();
+            for k in 0..n {
+                let (taille, h) = hauteur_saisie(ui.painter(), &self.equations[k], base, libre - decale - 6.0, 150.0);
+                let (zone, _) = ui.allocate_exact_size(vec2(l, (h + marge).max(mini)), Sense::hover());
+                if n > 1 && self.equations[k].row.is_empty() {
+                    ui.painter().text(pos2(zone.left() + GAUCHE + decale + 8.0, zone.center().y), Align2::LEFT_CENTER, "autre équation du système", FontId::proportional(15.0), PALE);
+                }
+                let r = Rect::from_min_max(zone.min + vec2(GAUCHE + decale, 0.0), zone.max - vec2(DROITE, 0.0));
+                self.champ(ui, r, taille, &format!("Équation {}", k + 1), k);
+            }
+            if n > 1 {
+                let d = vec2(zone_x(ui) + GAUCHE, haut + 6.0);
+                let trace: Vec<Pos2> = rendu::accolade(ui.cursor().top() - haut - 12.0, 13.0).into_iter().map(|q| q + d).collect();
+                ui.painter().line(trace, Stroke::new(1.9, ENCRE));
+            }
             self.message(ui);
-            if self.equation.row.is_empty() {
-                let exemples = [("2x\\p{2}−5x−3=0", "second degré"), ("x\\p{3}−6x\\p{2}+11x−6=0", "troisième degré"), ("cos(x)=\\f{1}{2}", "trigonométrie"), ("e\\p{x}=3−x", "sans formule")];
+            if self.equations.iter().all(|s| s.row.is_empty()) {
+                let exemples = [("2x\\p{2}−5x−3=0", "second degré"), ("x\\p{3}−6x\\p{2}+11x−6=0", "troisième degré"), ("cos(x)=\\f{1}{2}", "trigonométrie"), ("e\\p{x}=3−x", "sans formule"), ("\\y2{2x+3y=7}{4x−y=1}", "système")];
                 if let Some(r) = self.accueil(ui, "Tapez une équation : elle se résout pendant que vous écrivez.", &exemples) {
-                    self.equation.remplacer(r);
+                    let lignes = if let [Item::B(Sorte::Sys(_), k)] = &r[..] { k.clone() } else { vec![r] };
+                    self.equations = lignes.into_iter().map(Saisie::avec).collect();
+                    self.aller(self.equations.len() - 1);
                     self.change();
                 }
                 return;
             }
-            let Some(res) = &self.resolution else { return };
+            let Some(mut res) = self.resolution.take() else { return };
             let reste = ui.available_rect_before_wrap();
-            let courbe = res.courbe.as_ref().filter(|_| reste.height() > 90.0);
-            let l_gauche = if courbe.is_some() { (libre - 24.0) * 0.58 } else { libre };
+            let tracee = res.courbe.is_some() && reste.height() > 120.0;
+            let l_gauche = if tracee { (libre - 24.0) * 0.58 } else { libre };
             let gauche = Rect::from_min_size(reste.min + vec2(GAUCHE, 0.0), vec2(l_gauche, reste.height()));
             let (mut rayon, unite) = (self.rayon, self.unite());
+            let decimal = self.equations.iter().any(|s| contient_virgule(&s.row));
             ui.scope_builder(egui::UiBuilder::new().max_rect(gauche), |ui| {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| redaction(ui, res, contient_virgule(&self.equation.row), &mut rayon, unite));
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| redaction(ui, &res, decimal, &mut rayon, unite));
             });
-            if let Some(k) = courbe {
-                let r = Rect::from_min_max(pos2(gauche.right() + 24.0, reste.top()), pos2(reste.right() - DROITE, reste.bottom() - 8.0));
-                let r = Rect::from_min_size(r.min, vec2(r.width(), r.height().min(r.width() * 1.35)));
-                dessiner_courbe(ui, r, k, res.inconnue);
+            if let Some(k) = res.courbe.as_mut().filter(|_| tracee) {
+                let r = Rect::from_min_max(pos2(gauche.right() + 24.0, reste.top()), pos2(reste.right() - DROITE, reste.bottom() - 4.0));
+                vue_courbe(ui, r, k, &mut Env::new(self.deg, &valeurs(&self.feuille)));
             }
+            self.resolution = Some(res);
             if rayon != self.rayon {
                 self.rayon = rayon;
                 self.saisir = true;
                 self.change();
                 if self.resolution.is_none() {
-                    self.valider();
+                    self.erreur = self.resolue().err();
                 }
             }
         });
     }
+
+    fn vue_stats(&mut self, root: &mut Ui) {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(FOND)).show(root, |ui| {
+            let l = ui.available_width();
+            let libre = l - GAUCHE - DROITE;
+            let noms = if self.deux { ["Valeurs de x", "Valeurs de y"] } else { ["Valeurs", "Effectifs (facultatif)"] };
+            let h_max = ui.available_height() * 0.42;
+            egui::ScrollArea::vertical().id_salt("series").max_height(h_max).auto_shrink([false, true]).show(ui, |ui| {
+                for (k, nom) in noms.iter().enumerate() {
+                    let s = &self.stats[[0, if self.deux { 2 } else { 1 }][k]];
+                    let h = boite_saisie(ui.painter(), s, 24.0, libre - 6.0).taille().y;
+                    let (zone, _) = ui.allocate_exact_size(vec2(l, (h + 20.0).max(44.0) + 22.0), Sense::hover());
+                    ui.painter().text(zone.min + vec2(GAUCHE, 6.0), Align2::LEFT_TOP, nom, FontId::proportional(14.0), GRIS);
+                    let r = Rect::from_min_max(zone.min + vec2(GAUCHE, 22.0), zone.max - vec2(DROITE, 0.0));
+                    self.champ(ui, r, 24.0, nom, k);
+                    let actif = self.actif == k;
+                    ui.painter().hline(r.x_range(), zone.bottom() - 1.0, Stroke::new(if actif { 1.5 } else { 1.0 }, if actif { ENCRE } else { LIGNE }));
+                }
+            });
+            ui.add_space(6.0);
+            self.message(ui);
+            if self.contenu().iter().all(Vec::is_empty) {
+                let (consigne, exemples) = if self.deux {
+                    ("Tapez les x, puis les y, séparés par des espaces.", [("\\y2{1;2;3;4;5;6}{12;15;15;19;22;23}", "nuage de points")])
+                } else {
+                    ("Tapez les valeurs séparées par des espaces, ou collez une colonne de tableur.", [("12;15;9;14;11;15;8;17", "série de notes")])
+                };
+                if let Some(r) = self.accueil(ui, consigne, &exemples) {
+                    if let [Item::B(_, k)] = &r[..] {
+                        self.stats[0].remplacer(k[0].clone());
+                        self.stats[2].remplacer(k[1].clone());
+                    } else {
+                        self.stats[0].remplacer(r);
+                    }
+                    self.aller(0);
+                    self.change();
+                }
+                return;
+            }
+            let Some(mut s) = self.stat.take() else { return };
+            let reste = ui.available_rect_before_wrap();
+            let (x0, demi) = (reste.left() + GAUCHE, (libre - 40.0) / 2.0);
+            if let Some(b) = &s.boite {
+                egui::ScrollArea::vertical().id_salt("resultats").auto_shrink(false).show(ui, |ui| {
+                    let n = s.lignes.len().div_ceil(2);
+                    let (zone, _) = ui.allocate_exact_size(vec2(l, n as f32 * H_LIGNE + 8.0), Sense::hover());
+                    for (k, lignes) in s.lignes.chunks(n).enumerate() {
+                        tableau(ui, lignes, Rect::from_min_size(pos2(x0 + k as f32 * (demi + 40.0), zone.top()), vec2(demi, zone.height())));
+                    }
+                    let (zone, _) = ui.allocate_exact_size(vec2(l, 130.0), Sense::hover());
+                    moustaches(ui, Rect::from_min_max(zone.min + vec2(GAUCHE, 16.0), zone.max - vec2(DROITE, 0.0)), b, s.lignes[1].2.z.re);
+                });
+            } else if let Some(k) = &mut s.courbe {
+                let gauche = Rect::from_min_size(pos2(x0, reste.top()), vec2(demi, reste.height()));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(gauche), |ui| {
+                    egui::ScrollArea::vertical().id_salt("resultats").auto_shrink(false).show(ui, |ui| {
+                        if let Some(d) = &s.droite {
+                            let r = lire(d);
+                            let b = ajustee(ui.painter(), &r, 27.0, demi - 8.0, 14.0);
+                            let (zone, rep) = ui.allocate_exact_size(vec2(demi, b.taille().y + 22.0), Sense::hover());
+                            b.peindre(ui.painter(), pos2(zone.left(), zone.top() + 8.0 + b.h), ROUGE);
+                            rep.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Droite d’ajustement : {}", texte(&r))));
+                        }
+                        let (zone, _) = ui.allocate_exact_size(vec2(demi - 8.0, s.lignes.len() as f32 * H_LIGNE + 8.0), Sense::hover());
+                        tableau(ui, &s.lignes, zone);
+                    });
+                });
+                let r = Rect::from_min_max(pos2(gauche.right() + 40.0, reste.top()), pos2(reste.right() - DROITE, reste.bottom() - 4.0));
+                vue_courbe(ui, r, k, &mut Env::new(false, &[]));
+            }
+            self.stat = Some(s);
+        });
+    }
+}
+
+const H_LIGNE: f32 = 34.0;
+
+fn id_champ(k: usize) -> Id {
+    Id::unique(("champ", k))
+}
+
+fn zone_x(ui: &Ui) -> f32 {
+    ui.max_rect().left()
+}
+
+fn boite_saisie(p: &Painter, s: &Saisie, taille: f32, largeur: f32) -> Boite {
+    if s.liste { rendu::liste(p, &s.row, taille, largeur) } else { ajustee(p, &s.row, taille, largeur, taille * 0.5) }
+}
+
+fn hauteur_saisie(p: &Painter, s: &Saisie, taille: f32, largeur: f32, max: f32) -> (f32, f32) {
+    let h = boite_saisie(p, s, taille, largeur).taille().y;
+    if h <= max {
+        return (taille, h);
+    }
+    let taille = (taille * max / h).max(13.0);
+    (taille, boite_saisie(p, s, taille, largeur).taille().y)
+}
+
+fn tableau(ui: &Ui, lignes: &[(&str, &str, Val)], r: Rect) {
+    let p = ui.painter();
+    for (k, (nom, symbole, v)) in lignes.iter().enumerate() {
+        let y = r.top() + (k as f32 + 0.5) * H_LIGNE;
+        let (signe, t) = stats::ecrire(v);
+        let maths = lire(&format!("{symbole} {signe} {t}"));
+        let mut b = rangee(p, &maths, 19.0, &vec![]);
+        let g = p.layout_no_wrap((*nom).into(), FontId::proportional(14.5), GRIS);
+        if g.size().x + b.l + 10.0 > r.width() {
+            b = rangee(p, &lire(&format!("{signe} {t}")), 19.0, &vec![]);
+        }
+        b.peindre(p, pos2(r.right() - b.l, y + 6.0), ENCRE);
+        p.galley(pos2(r.left(), y + 2.0 - g.size().y / 2.0), g, GRIS);
+        p.hline(r.x_range(), y + H_LIGNE / 2.0, Stroke::new(1.0, LIGNE));
+        let zone = Rect::from_center_size(pos2(r.center().x, y), vec2(r.width(), H_LIGNE));
+        ui.interact(zone, ui.scope_id().with(nom), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{nom} : {}", texte(&maths))));
+    }
+}
+
+fn pas(etendue: f64, n: f64) -> f64 {
+    let brut = etendue / n;
+    let dix = 10f64.powf(brut.log10().floor());
+    dix * [1.0, 2.0, 5.0, 10.0].into_iter().find(|m| m * dix >= brut).unwrap_or(10.0)
+}
+
+fn graduations(b: [f64; 2], s: f64) -> Vec<(f64, String)> {
+    let chiffres = ((b[0].abs().max(b[1].abs()) / s).log10().floor() as i64 + 2).clamp(2, 14) as usize;
+    ((b[0] / s).ceil() as i64..=(b[1] / s).floor() as i64).map(|j| (j as f64 * s, nombre(j as f64 * s, chiffres))).collect()
+}
+
+fn moustaches(ui: &Ui, r: Rect, b: &[f64; 5], moyenne: f64) {
+    let p = ui.painter();
+    let e = if b[4] > b[0] { b[4] - b[0] } else { b[0].abs().max(1.0) };
+    let bornes = [b[0] - e * 0.05, b[4] + e * 0.05];
+    let x = |v: f64| r.left() + ((v - bornes[0]) / (bornes[1] - bornes[0])) as f32 * r.width();
+    let (y, h, axe) = (r.top() + 26.0, 20.0, r.top() + 72.0);
+    let trait_ = Stroke::new(1.8, ENCRE);
+    p.hline(x(b[0])..=x(b[1]), y, trait_);
+    p.hline(x(b[3])..=x(b[4]), y, trait_);
+    for v in [b[0], b[4]] {
+        p.vline(x(v), y - h * 0.5..=y + h * 0.5, trait_);
+    }
+    p.rect(Rect::from_min_max(pos2(x(b[1]), y - h), pos2(x(b[3]), y + h)), 0.0, SURVOL, trait_, StrokeKind::Middle);
+    p.vline(x(b[2]), y - h..=y + h, Stroke::new(3.0, ROUGE));
+    p.circle(pos2(x(moyenne), y), 4.0, ENCRE, Stroke::new(1.5, FOND));
+    p.hline(r.x_range(), axe, Stroke::new(1.0, PALE));
+    let police = FontId::new(13.0, rendu::romain());
+    for (v, t) in graduations(bornes, pas(bornes[1] - bornes[0], r.width() as f64 / 60.0)) {
+        p.vline(x(v), axe - 3.0..=axe + 3.0, Stroke::new(1.0, PALE));
+        texte_simple(p, pos2(x(v), axe + 6.0), Align2::CENTER_TOP, &t, &police);
+    }
+    let legende = "Boîte de Q1 à Q3, trait rouge : médiane, point : moyenne";
+    p.text(pos2(r.left(), axe + 28.0), Align2::LEFT_TOP, legende, FontId::proportional(13.5), GRIS);
+    ui.interact(r, ui.scope_id().with("boite"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("Diagramme en boîte. {legende}.")));
+}
+
+fn bouton(ui: &Ui, r: Rect, t: &str, aide: &str) -> bool {
+    let rep = ui.interact(r, ui.scope_id().with(aide), Sense::click());
+    fond_bouton(ui, r, &rep, false);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, t, FontId::proportional(if t.chars().count() == 1 { 20.0 } else { 14.0 }), ENCRE);
+    rep.widget_info(|| WidgetInfo::labeled(Role::Button, true, aide));
+    rep.on_hover_text(aide).clicked()
+}
+
+fn vue_courbe(ui: &mut Ui, zone: Rect, k: &mut Courbe, env: &mut Env) {
+    let r = Rect::from_min_size(zone.min, vec2(zone.width(), (zone.height() - 36.0).min(zone.width() * 1.35)));
+    let rep = ui.interact(r, ui.scope_id().with("courbe"), Sense::CLICK | Sense::DRAG);
+    let bas = Rect::from_min_size(pos2(r.right() - 32.0, r.bottom() + 4.0), vec2(32.0, 30.0));
+    let (mut facteur, mut centre) = (1.0f64, [0.5f64, 0.5]);
+    if bouton(ui, bas, "+", "Agrandir la courbe (ou molette)") {
+        facteur = 1.0 / 1.5;
+    }
+    if bouton(ui, bas.translate(vec2(-36.0, 0.0)), "−", "Réduire la courbe (ou molette)") {
+        facteur = 1.5;
+    }
+    let deplacee = [k.x, k.y] != k.depart;
+    let recentrer = deplacee && bouton(ui, Rect::from_min_max(bas.min - vec2(122.0, 0.0), bas.max - vec2(72.0 - 4.0, 0.0)), "Recentrer", "Revenir à la vue de départ (ou double-clic)");
+    if let Some(q) = rep.hover_pos() {
+        let (molette, pince) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        if molette != 0.0 || pince != 1.0 {
+            facteur = (-molette as f64 * 0.004).exp() / pince as f64;
+            centre = [((q.x - r.left()) / r.width()) as f64, ((r.bottom() - q.y) / r.height()) as f64];
+        }
+    }
+    let glisse = rep.drag_delta();
+    if recentrer || rep.double_clicked() {
+        let [x, y] = k.depart;
+        k.cadrer(x, y, env);
+    } else if facteur != 1.0 || glisse != egui::Vec2::ZERO {
+        let vue = |b: [f64; 2], c: f64, d: f32, taille: f32| {
+            let l = b[1] - b[0];
+            let a = b[0] + l * c * (1.0 - facteur) - l * (d / taille) as f64;
+            [a, a + l * facteur]
+        };
+        k.cadrer(vue(k.x, centre[0], glisse.x, r.width()), vue(k.y, centre[1], -glisse.y, r.height()), env);
+    }
+    dessiner_courbe(ui, r, k);
+    let lu = k.racines.iter().map(|z| z.1.as_str()).collect::<Vec<_>>().join(", ");
+    let nom = if k.nuage.is_empty() { format!("Courbe de la différence entre les deux côtés selon {}. Elle coupe l’axe en : {lu}.", k.inconnue) } else { "Nuage de points et droite d’ajustement.".into() };
+    rep.widget_info(|| WidgetInfo::labeled(Role::Image, true, &nom));
+    rep.on_hover_cursor(egui::CursorIcon::Grab).on_hover_and_drag_cursor(egui::CursorIcon::Grabbing);
 }
 
 fn fond_bouton(ui: &Ui, r: Rect, rep: &Response, actif: bool) {
@@ -727,6 +1118,7 @@ fn redaction(ui: &mut Ui, res: &Resolution, decimal: bool, rayon: &mut f64, unit
     }
     ui.add_space(12.0);
     let plusieurs = res.solutions.len() > 1;
+    let couples = res.noms.iter().any(|n| n.contains('\\'));
     let boites: Vec<(Row, Boite, Option<Boite>)> = res
         .solutions
         .iter()
@@ -734,7 +1126,8 @@ fn redaction(ui: &mut Ui, res: &Resolution, decimal: bool, rayon: &mut f64, unit
         .map(|(k, v)| {
             let (signe, t, second) = v.ecrire(decimal);
             let indice = if plusieurs { format!("\\b{{{}}}", k + 1) } else { String::new() };
-            let r = lire(&format!("{}{indice} {signe} {t}", res.inconnue));
+            let nom = res.noms.get(k).cloned().unwrap_or_else(|| format!("{}{indice}", res.inconnue));
+            let r = lire(&format!("{nom} {signe} {t}"));
             let b = ajustee(ui.painter(), &r, 29.0, l, 14.0);
             (r, b, second.map(|s| rangee(ui.painter(), &lire(&s), 14.5, &vec![])))
         })
@@ -744,7 +1137,7 @@ fn redaction(ui: &mut Ui, res: &Resolution, decimal: bool, rayon: &mut f64, unit
         let (mut x, mut fin, mut haut, mut bas) = (0.0f32, k, 0.0f32, 0.0f32);
         while let Some((_, b, s)) = boites.get(fin) {
             let large = b.l.max(s.as_ref().map_or(0.0, |s| s.l));
-            if fin > k && x + large > l {
+            if fin > k && (x + large > l || (couples && fin == k + 2)) {
                 break;
             }
             x += large + 34.0;
@@ -786,43 +1179,39 @@ fn redaction(ui: &mut Ui, res: &Resolution, decimal: bool, rayon: &mut f64, unit
     ui.add_space(12.0);
 }
 
-fn dessiner_courbe(ui: &mut Ui, r: Rect, k: &Courbe, inconnue: char) {
+fn dessiner_courbe(ui: &Ui, r: Rect, k: &Courbe) {
     let p: Painter = ui.painter().with_clip_rect(r);
     let x = |v: f64| r.left() + ((v - k.x[0]) / (k.x[1] - k.x[0])) as f32 * r.width();
     let y = |v: f64| r.bottom() - ((v - k.y[0]) / (k.y[1] - k.y[0])) as f32 * r.height();
-    let (ax, ay) = (x(0.0).clamp(r.left(), r.right()), y(0.0));
+    let (ax, ay) = (x(0.0).clamp(r.left() + 1.0, r.right() - 1.0), y(0.0).clamp(r.top() + 1.0, r.bottom() - 1.0));
     let trait_axe = Stroke::new(1.2, ENCRE);
-    p.hline(r.x_range(), ay, trait_axe);
-    if (r.left()..=r.right()).contains(&x(0.0)) {
-        p.vline(ax, r.y_range(), trait_axe);
-    }
+    let axe_visible = r.y_range().contains(y(0.0));
+    p.hline(r.x_range(), ay, if axe_visible { trait_axe } else { Stroke::new(1.0, LIGNE) });
+    p.vline(ax, r.y_range(), if r.x_range().contains(x(0.0)) { trait_axe } else { Stroke::new(1.0, LIGNE) });
     let police = FontId::new(13.0, rendu::romain());
-    let pres = |q: f32| k.racines.iter().any(|z| (x(z.0) - q).abs() < 13.0);
-    let pas = |etendue: f64, n: f64| {
-        let brut = etendue / n;
-        let dix = 10f64.powf(brut.log10().floor());
-        dix * [1.0, 2.0, 5.0, 10.0].into_iter().find(|m| m * dix >= brut).unwrap_or(10.0)
-    };
-    let graduations = |b: [f64; 2], s: f64| ((b[0] / s).ceil() as i64..=(b[1] / s).floor() as i64).map(move |j| j as f64 * s).filter(|v| *v != 0.0);
-    for v in graduations(k.x, pas(k.x[1] - k.x[0], r.width() as f64 / 46.0)) {
+    let pres = |q: f32| axe_visible && k.racines.iter().any(|z| (x(z.0) - q).abs() < 13.0);
+    let large = p.layout_no_wrap(nombre(k.x[1], 14), police.clone(), GRIS).size().x.min(60.0).max(if k.x == k.depart[0] { 0.0 } else { 36.0 });
+    let ecart_x = if k.x == k.depart[0] && k.nuage.is_empty() { 46.0 } else { large + 26.0 };
+    for (v, t) in graduations(k.x, pas(k.x[1] - k.x[0], (r.width() / ecart_x) as f64)).into_iter().filter(|g| g.0 != 0.0) {
         let q = x(v);
         if q > r.left() + 12.0 && q < r.right() - 12.0 && !pres(q) {
             p.vline(q, ay - 3.0..=ay + 3.0, trait_axe);
-            texte_simple(&p, pos2(q, ay + 5.0), Align2::CENTER_TOP, &nombre(v, 4), &police);
+            let (dy, cote) = if ay < r.bottom() - 22.0 { (5.0, Align2::CENTER_TOP) } else { (-5.0, Align2::CENTER_BOTTOM) };
+            texte_simple(&p, pos2(q, ay + dy), cote, &t, &police);
         }
     }
-    for v in graduations(k.y, pas(k.y[1] - k.y[0], r.height() as f64 / 64.0)) {
+    for (v, t) in graduations(k.y, pas(k.y[1] - k.y[0], r.height() as f64 / 64.0)).into_iter().filter(|g| g.0 != 0.0) {
         let q = y(v);
         if q > r.top() + 10.0 && q < r.bottom() - 10.0 {
             p.hline(ax - 3.0..=ax + 3.0, q, trait_axe);
             let (dx, cote) = if ax > r.left() + 40.0 { (-7.0, Align2::RIGHT_CENTER) } else { (7.0, Align2::LEFT_CENTER) };
-            texte_simple(&p, pos2(ax + dx, q), cote, &nombre(v, 4), &police);
+            texte_simple(&p, pos2(ax + dx, q), cote, &t, &police);
         }
     }
     let mut morceau: Vec<Pos2> = vec![];
     let finir = |m: &mut Vec<Pos2>| {
         if m.len() > 1 {
-            p.line(std::mem::take(m), Stroke::new(2.4, ENCRE));
+            p.line(std::mem::take(m), Stroke::new(2.4, if k.nuage.is_empty() { ENCRE } else { ROUGE }));
         }
         m.clear();
     };
@@ -842,7 +1231,10 @@ fn dessiner_courbe(ui: &mut Ui, r: Rect, k: &Courbe, inconnue: char) {
     finir(&mut morceau);
     let serrees = k.racines.windows(2).any(|w| x(w[1].0) - x(w[0].0) < 56.0);
     let nommer = k.racines.len() <= 4 && !serrees;
-    for (v, t, monte) in &k.racines {
+    for q in &k.nuage {
+        p.circle(pos2(x(q[0]), y(q[1])), 5.0, ENCRE, Stroke::new(1.5, FOND));
+    }
+    for (v, t, monte) in k.racines.iter().filter(|_| axe_visible) {
         let q = pos2(x(*v), ay);
         p.circle(q, 5.5, ROUGE, Stroke::new(2.0, FOND));
         if nommer {
@@ -850,9 +1242,6 @@ fn dessiner_courbe(ui: &mut Ui, r: Rect, k: &Courbe, inconnue: char) {
             p.text(q + vec2(dx, -5.0), cote, t, FontId::new(16.0, rendu::romain()), ROUGE);
         }
     }
-    let lu = k.racines.iter().map(|z| z.1.as_str()).collect::<Vec<_>>().join(", ");
-    ui.interact(r, ui.scope_id().with("courbe"), Sense::hover())
-        .widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("Courbe de la différence entre les deux côtés selon {inconnue}. Elle coupe l’axe en : {lu}.")));
 }
 
 fn texte_simple(p: &Painter, q: Pos2, cote: Align2, t: &str, police: &FontId) {
@@ -883,14 +1272,20 @@ impl eframe::App for App {
 
     fn ui(&mut self, root: &mut Ui, _: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
-        if ctx.memory(|m| m.has_focus(Id::unique("champ"))) {
+        self.suivre = false;
+        if (0..systeme::MAX).any(|k| ctx.memory(|m| m.has_focus(id_champ(k)))) {
             self.clavier(&ctx);
         }
         egui::Panel::top("entete").resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(FOND).inner_margin(Margin::ZERO)).show(root, |ui| self.entete(ui));
         match self.mode {
             Mode::Calcul => self.vue_calcul(root),
             Mode::Equation => self.vue_equation(root),
+            Mode::Stats => self.vue_stats(root),
         }
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.enregistrer();
     }
 }
 
@@ -911,6 +1306,21 @@ fn gestes(t: &str) -> Vec<Event> {
                 let pos = pos2(x, y);
                 g.push(Event::PointerMoved(pos));
                 g.extend([true, false].map(|pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }));
+            }
+            '~' | '%' => {
+                let v: Vec<f32> = it.by_ref().take_while(|c| *c != ';').collect::<String>().split(',').filter_map(|v| v.parse().ok()).collect();
+                let appui = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                match (ch, &v[..]) {
+                    ('~', [x, y, d]) => {
+                        g.push(Event::PointerMoved(pos2(*x, *y)));
+                        g.push(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, *d), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() });
+                    }
+                    ('%', [x, y, x2, y2]) => {
+                        let (a, b) = (pos2(*x, *y), pos2(*x2, *y2));
+                        g.extend([Event::PointerMoved(a), appui(a, true), Event::PointerMoved(a.lerp(b, 0.5)), Event::PointerMoved(b), appui(b, false)]);
+                    }
+                    _ => {}
+                }
             }
             _ => g.push(Event::Text(ch.to_string())),
         }
@@ -944,11 +1354,13 @@ mod tests {
 
     #[test]
     fn feuille_gardee() {
-        let (deg, f) = charger("rad\nrad\t\\f{12!}{5!×7!}\ndeg\tsin(30)\nrad\t\\r{r1}+r2\nrad\tr9\nligne abîmée\n");
+        let (deg, f, series) = charger("rad\nrad\t\\f{12!}{5!×7!}\ndeg\tsin(30)\nrad\t\\r{r1}+r2\nrad\tr9\nligne abîmée\nx\t12;\\f{1}{3}\n");
         assert!(!deg);
         let res: Vec<String> = f.iter().map(|l| l.val.as_ref().map_or("erreur".into(), |v| v.ecrire(false).1)).collect();
         assert_eq!(res, ["792", "\\f{1}{2}", "\\f{1 + 12\\r{22}}{2}", "erreur"]);
-        let (_, g) = charger(&sauver(true, &f));
+        assert_eq!(ecrire(&series[0].row), "12;\\f{1}{3}");
+        let (_, g, s) = charger(&sauver(true, &f, &series));
+        assert!(s[0].liste && s[0].row == series[0].row && s[2].row.is_empty());
         assert_eq!(f.iter().map(|l| &l.row).collect::<Vec<_>>(), g.iter().map(|l| &l.row).collect::<Vec<_>>());
         assert!(charger("").1.is_empty());
     }
