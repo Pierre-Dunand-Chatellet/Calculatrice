@@ -14,6 +14,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, Event, FontFamily, FontId,
 use equation::{Courbe, Etape, Reglages, Resolution, PLUSIEURS};
 use exact::nombre;
 use matrice::Res;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rendu::{ajustee, rangee, Boite};
 use saisie::{contient_virgule, ecrire, fermer, lire, texte, Item, Row, Saisie, Sorte};
 use stats::Stats;
@@ -187,6 +188,21 @@ fn charger(t: &str) -> (bool, Vec<Ligne>, [Saisie; 3]) {
     (deg, f, series)
 }
 
+fn colorer_barre(cc: &eframe::CreationContext) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(fenetre: isize, attribut: u32, valeur: *const u32, taille: u32) -> i32;
+    }
+    const MODE_SOMBRE: u32 = 20;
+    const COULEUR_FOND: u32 = 35;
+    const COULEUR_TEXTE: u32 = 36;
+    let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) else { return };
+    let bgr = |c: Color32| u32::from_le_bytes([c.r(), c.g(), c.b(), 0]);
+    for (attribut, valeur) in [(MODE_SOMBRE, 0), (COULEUR_FOND, bgr(FOND)), (COULEUR_TEXTE, bgr(ENCRE))] {
+        unsafe { DwmSetWindowAttribute(h.hwnd.get(), attribut, &valeur, 4) };
+    }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext, capture: Option<Capture>) -> Self {
         let mut polices = egui::FontDefinitions::default();
@@ -210,6 +226,7 @@ impl App {
         }
         cc.egui_ctx.set_fonts(polices);
         cc.egui_ctx.set_theme(egui::ThemePreference::Light);
+        colorer_barre(cc);
         cc.egui_ctx.all_styles_mut(|s| {
             s.visuals = egui::Visuals::light();
             s.visuals.override_text_color = Some(ENCRE);
