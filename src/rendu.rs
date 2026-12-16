@@ -135,6 +135,85 @@ fn ouvrante(r: &Row, fin: usize) -> usize {
         .unwrap_or(fin)
 }
 
+fn courbe_paren(h: f32, l: f32, miroir: bool) -> Vec<Pos2> {
+    (0..=24)
+        .map(|k| {
+            let s = k as f32 / 12.0 - 1.0;
+            let x = l * s * s;
+            pos2(if miroir { l - x } else { x }, h * k as f32 / 24.0)
+        })
+        .collect()
+}
+
+pub fn accolade(h: f32, l: f32) -> Vec<Pos2> {
+    let (m, r) = (l / 2.0, (h * 0.12).min(l));
+    let quart = |x0: f32, y0: f32, x1: f32, y1: f32, fin: bool| {
+        (0..=8).map(move |k| {
+            let a = k as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+            let (u, v) = if fin { (1.0 - a.cos(), a.sin()) } else { (a.sin(), 1.0 - a.cos()) };
+            pos2(x0 + (x1 - x0) * u, y0 + (y1 - y0) * v)
+        })
+    };
+    let haut: Vec<Pos2> = quart(l, 0.0, m, r, false).chain(quart(m, h / 2.0 - r, 0.0, h / 2.0, true)).collect();
+    let bas: Vec<Pos2> = haut.iter().rev().map(|q| pos2(q.x, h - q.y)).collect();
+    haut.into_iter().chain(bas).collect()
+}
+
+fn grille(s: &mut Boite, cases: Vec<Boite>, colonnes: usize, t: f32, centre: bool) {
+    let (jeu_x, jeu_y) = (t * 0.75, t * 0.34);
+    let larges: Vec<f32> = (0..colonnes).map(|j| cases.iter().skip(j).step_by(colonnes).map(|b| b.l).fold(0.0, f32::max)).collect();
+    let hauts: Vec<(f32, f32)> = cases.chunks(colonnes).map(|l| l.iter().fold((t * 0.72, t * 0.1), |m, b| (m.0.max(b.h), m.1.max(b.b)))).collect();
+    let total = hauts.iter().map(|h| h.0 + h.1).sum::<f32>() + jeu_y * (hauts.len() - 1) as f32;
+    let (x0, mut y) = (s.l, -t * 0.26 - total / 2.0);
+    let mut it = cases.into_iter();
+    for (h, b) in hauts {
+        let mut x = x0;
+        for l in &larges {
+            let Some(k) = it.next() else { break };
+            let dx = if centre { (l - k.l) / 2.0 } else { 0.0 };
+            s.poser(k, x + dx, y + h);
+            x += l + jeu_x;
+        }
+        y += h + b + jeu_y;
+    }
+    s.l = x0 + larges.iter().sum::<f32>() + jeu_x * (colonnes - 1) as f32;
+}
+
+pub fn liste(p: &Painter, r: &Row, t: f32, largeur: f32) -> Boite {
+    let mut s = Boite::default();
+    let (mut x, mut y, mut debut) = (0.0f32, 0.0f32, 0);
+    let mut morceaux = vec![];
+    while debut <= r.len() {
+        let fin = (debut..r.len()).find(|&k| r[k] == Item::C(';')).map_or(r.len(), |k| k + 1);
+        let mut b = rangee(p, &r[debut..fin].to_vec(), t, &vec![]);
+        for a in &mut b.arrets {
+            match a.curseur.chemin.first_mut() {
+                Some(c) => c.0 += debut,
+                None => a.curseur.pos += debut,
+            }
+        }
+        if fin < r.len() || r.last() == Some(&Item::C(';')) {
+            b.arrets.retain(|a| !a.curseur.chemin.is_empty() || a.curseur.pos < fin);
+        }
+        morceaux.push(b);
+        if fin == r.len() && r.last() != Some(&Item::C(';')) || debut == r.len() {
+            break;
+        }
+        debut = fin;
+    }
+    let interligne = morceaux.iter().map(|b| b.h + b.b + t * 0.3).fold(t * 1.5, f32::max);
+    for b in morceaux {
+        if x > 0.0 && x + b.l > largeur {
+            (x, y) = (0.0, y + interligne);
+        }
+        let l = b.l;
+        s.poser(b, x, y);
+        x += l;
+        s.l = s.l.max(x);
+    }
+    s
+}
+
 pub fn rangee(p: &Painter, r: &Row, t: f32, chemin: &Chemin) -> Boite {
     let mut s = Boite { h: t * 0.72, b: t * 0.05, ..Default::default() };
     let arret = |s: &mut Boite, pos: usize| {
@@ -221,6 +300,11 @@ pub fn rangee(p: &Painter, r: &Row, t: f32, chemin: &Chemin) -> Boite {
                 s.l += if colle { 0.0 } else { t * 0.25 };
             }
             '\u{202f}' => s.l += t * 0.16,
+            ';' => {
+                s.l += t * 0.16;
+                s.ajouter(glyphe(p, ch, t, romain()));
+                s.l += t * 0.34;
+            }
             '(' | ')' => {
                 let (h, b) = etendue[i].unwrap_or((0.0, 0.0));
                 s.ajouter(parenthese(p, ch, t, h, b));
@@ -270,6 +354,34 @@ fn bloc(p: &Painter, sorte: Sorte, k: &[Row], t: f32, chemin: &Chemin, i: usize,
             let e = case(0, petit);
             s.l = e.l + t * 0.04;
             s.poser(e, t * 0.02, t * 0.2);
+        }
+        Sorte::Bar => {
+            let d = case(0, t);
+            let (l, h) = (d.l, d.h.min(t * 0.5) + t * 0.14);
+            s.ajouter(d);
+            s.dessins.push(Dessin::Trait(vec![pos2(l * 0.1, -h), pos2(l, -h)], trait_));
+        }
+        Sorte::Mat(_, c) => {
+            let cases = (0..k.len()).map(|n| case(n, if chemin.is_empty() { t * 0.94 } else { t * 0.82 })).collect();
+            let l = t * 0.26;
+            s.l = t * 0.1 + l + t * 0.04;
+            grille(&mut s, cases, c, t, true);
+            let (haut, bas) = (s.h + t * 0.12, s.b + t * 0.12);
+            let droite = s.l + t * 0.04;
+            for (x, miroir) in [(t * 0.1, false), (droite, true)] {
+                let trace = courbe_paren(haut + bas, l, miroir).into_iter().map(|q| q + vec2(x, -haut)).collect();
+                s.dessins.push(Dessin::Trait(trace, (t * 0.066).max(1.2)));
+            }
+            (s.l, s.h, s.b) = (droite + l + t * 0.1, haut, bas);
+        }
+        Sorte::Sys(_) => {
+            let cases = (0..k.len()).map(|n| case(n, t)).collect();
+            let l = t * 0.42;
+            s.l = l + t * 0.22;
+            grille(&mut s, cases, 1, t, false);
+            let haut = s.h;
+            let trace = accolade(haut + s.b, l).into_iter().map(|q| q + vec2(0.0, -haut)).collect();
+            s.dessins.push(Dessin::Trait(trace, (t * 0.066).max(1.2)));
         }
         Sorte::Rac => {
             let d = case(0, t);
