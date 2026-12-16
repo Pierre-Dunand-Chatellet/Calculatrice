@@ -6,6 +6,7 @@ $mingw = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory 
     ForEach-Object { Join-Path $_.FullName "mingw64\bin" } | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $mingw) { throw "MinGW (WinLibs) introuvable : winget install BrechtSanders.WinLibs.POSIX.UCRT" }
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$mingw;$env:PATH"
+$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
 $env:CARGO_TARGET_DIR = "$env:USERPROFILE\calculatrice-target"
 
 if (-not $SansTest) {
