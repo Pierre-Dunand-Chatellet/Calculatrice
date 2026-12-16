@@ -10,6 +10,12 @@ Une calculatrice pour Windows qui s'écrit comme une feuille de maths : les frac
 
 ![Une droite d'ajustement et son nuage de points](docs/statistiques.png)
 
+## Télécharger
+
+[Calculatrice.exe](https://github.com/Pierre-Dunand-Chatellet/Calculatrice/releases/latest/download/Calculatrice.exe) pour Windows 11 (pas essayé sous Windows 10) : un seul fichier, rien à installer, pas de connexion internet nécessaire.
+
+L'exe n'est pas signé. Au premier lancement, Windows peut afficher « Windows a protégé votre ordinateur » : cliquer sur « Informations complémentaires », puis « Exécuter quand même ».
+
 ## Calcul
 
 - Résultats exacts quand c'est possible (`5/6`, `6√22`, `2π/3`), avec la valeur décimale en dessous. `=` veut dire exact, `≈` veut dire arrondi.
@@ -49,4 +55,4 @@ Une calculatrice pour Windows qui s'écrit comme une feuille de maths : les frac
 
 ## Compiler
 
-Rust stable, puis `build.ps1` : il lance les tests, compile et pose l'exe dans `E:\04_Apps\Calculatrice`. L'appli utilise les polices Cambria et Sitka de Windows.
+Rust stable, puis `build.ps1` : il lance les tests, compile et pose l'exe dans le dossier choisi (`.\build.ps1 -Dossier C:\MesApplis\Calculatrice`). Il faut aussi MinGW (WinLibs), que le script cherche tout seul. L'appli utilise les polices Cambria et Sitka de Windows.
